@@ -24,6 +24,16 @@ class _Agent:
         return [], "summary"
 
 
+def test_requesting_response_survives_a_later_model_call() -> None:
+    agent = _Agent()
+    agent._interruptible_api_call = lambda kwargs: kwargs
+    observer = SandboxHermesObserver().instrument(agent)
+    agent._interruptible_api_call({"id": "first", "choices": [{"message": {"tool_calls": [{"id": "a"}]}}]})
+    agent._interruptible_api_call({"id": "later"})
+    agent.tool_start_callback("a", "terminal", {})
+    assert observer.finish({"messages": []}, None)["tools"][0]["response_id"] == "first"
+
+
 def test_sandbox_observer_records_model_tool_and_compaction_events() -> None:
     agent = _Agent()
     observer = SandboxHermesObserver().instrument(agent)

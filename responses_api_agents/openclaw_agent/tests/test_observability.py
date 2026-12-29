@@ -42,6 +42,40 @@ def _session(path: Path, session_id: str, text: str = "done") -> None:
     )
 
 
+def test_reported_timeout_keeps_requesting_response_and_interval() -> None:
+    ref = ModelServerRef(type="responses_api_models", name="policy")
+    request = NeMoGymResponseFunctionToolCall(type="function_call", call_id="a", name="bash", arguments="{}")
+    bundle = build_openclaw_observations(
+        "session",
+        [request],
+        [
+            {
+                "type": "message",
+                "message": {"role": "assistant", "responseId": "first", "content": [{"type": "toolCall", "id": "a"}]},
+            },
+            {"type": "message", "message": {"role": "assistant", "responseId": "later"}},
+            {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "a",
+                    "timestamp": 15,
+                    "isError": True,
+                    "details": {"status": "timeout", "durationMs": 250},
+                },
+            },
+        ],
+        transcript_available=True,
+        capture_key="rollout",
+        model_ref=ref,
+    )
+    (tool,) = _records(AgentObservationBundle.model_validate_json(bundle.model_dump_json()), ToolCallObservation)
+    assert tool.status == "timeout"
+    assert tool.model_call_ref.response_id == "first"
+    assert tool.timings[0].started_at == 14.75
+    assert tool.timings[0].duration_source == "reported"
+
+
 def test_discovers_cross_agent_session_tree(tmp_path: Path) -> None:
     main = tmp_path / "main" / "sessions"
     worker = tmp_path / "worker" / "sessions"

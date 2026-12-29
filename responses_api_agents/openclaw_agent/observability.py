@@ -22,6 +22,7 @@ from nemo_gym.trajectory import (
     ObservationGap,
     ToolCallObservation,
     join_agent_model_calls,
+    qualify_tool_observations,
 )
 
 
@@ -181,6 +182,7 @@ def build_openclaw_observation_tree(
     *,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
+    capture_key: str | None = None,
 ) -> AgentObservationBundle:
     """Combine per-session observations after exact store-based lineage discovery."""
     combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
@@ -193,6 +195,7 @@ def build_openclaw_observation_tree(
             transcript_available=any(event.get("type") == "message" for event in events),
             prefer_openclaw_session_id=False,
             model_ref=model_ref,
+            capture_key=capture_key,
         )
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
@@ -213,6 +216,8 @@ def build_openclaw_observation_tree(
                     invocation_id=invocation_id,
                 )
             )
+    if capture_key:
+        combined.schema_version = "2.0"
     return combined
 
 
@@ -265,6 +270,7 @@ def build_openclaw_observations(
     capture_correlated: bool = False,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
+    capture_key: str | None = None,
 ) -> AgentObservationBundle:
     events = list(events)
     openclaw_session_id = next(
@@ -353,6 +359,17 @@ def build_openclaw_observations(
                     detail=call_id,
                 )
             )
+    requests: dict[str, set[str]] = {}
+    for event in events:
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        response_id = message.get("responseId")
+        if not isinstance(response_id, str) or not response_id:
+            continue
+        for part in message.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "toolCall" and isinstance(part.get("id"), str):
+                requests.setdefault(part["id"], set()).add(response_id)
     tools: dict[str, ToolCallObservation] = {}
 
     for event in events:
@@ -396,8 +413,12 @@ def build_openclaw_observations(
                 tool.started_at = completed_at - float(duration) / 1000
                 tool.timing_source = "artifact"
 
+            if capture_key and model_ref is not None and len(requests.get(call_id, ())) == 1:
+                tool.model_call_ref = ModelCallRef(model_ref=model_ref, response_id=next(iter(requests[call_id])))
             native_status = details.get("status")
-            if (
+            if native_status in {"timeout", "cancelled"}:
+                tool.status = native_status
+            elif (
                 message.get("isError") is True
                 or native_status in {"error", "failed"}
                 or (type(details.get("exitCode")) is int and details["exitCode"] != 0)
@@ -405,8 +426,6 @@ def build_openclaw_observations(
                 tool.status = "failed"
             elif native_status in {"completed", "success", "ok"}:
                 tool.status = "completed"
-            elif native_status == "timeout":
-                tool.status = "timeout"
             elif message.get("isError") is False:
                 tool.status = "completed"
             else:
@@ -478,6 +497,8 @@ def build_openclaw_observations(
                     detail=tool.tool_call_id,
                 )
             )
+    if capture_key:
+        qualify_tool_observations(bundle, capture_key=capture_key)
     return bundle
 
 

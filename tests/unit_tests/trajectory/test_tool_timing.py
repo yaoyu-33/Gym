@@ -11,7 +11,12 @@ from pydantic import ValidationError
 from nemo_gym.core.operation_timing import OperationTiming
 from nemo_gym.rollouts.health.timeouts import read_rollout_timing
 from nemo_gym.rollouts.rollout_collection import enrich_run_result
-from nemo_gym.trajectory.tool_timing import normalize_operation_timing, normalize_tool_calls
+from nemo_gym.trajectory.tool_timing import (
+    normalize_operation_timing,
+    normalize_tool_calls,
+    qualify_tool_observations,
+    tool_session_instance,
+)
 from nemo_gym.trajectory.trajectory_format import project_trajectory_v1
 from nemo_gym.trajectory.trajectory_record import (
     AgentInvocation,
@@ -185,6 +190,66 @@ def test_summary_selects_boundary_and_does_not_align_unknown_clocks():
     assert read_rollout_timing({"ng_trajectory": trajectory}).tool_s == 2
     assert read_rollout_timing({"ng_trajectory": trajectory}, tool_boundary="executor").tool_s is None
     assert read_rollout_timing({"ng_trajectory": {"schema_version": "2.0", "tool_calls": []}}).tool_s is None
+
+
+@pytest.mark.parametrize("source", ["hermes", "openclaw", "opencode"])
+@pytest.mark.parametrize("status", ["failed", "timeout", "cancelled"])
+async def test_harness_tool_timing_and_recovered_failures(source: str, status: str) -> None:
+    model_ref = {"type": "responses_api_models", "name": "policy"}
+    instance = tool_session_instance(source, "0-0-a1")
+    root = AgentInvocation(invocation_id="root", agent_instance=instance)
+    if source == "opencode":
+        attempt = tool(instance=instance, status=status)
+        attempt.timings[0].clock_domain = "session-wall"
+    else:
+        attempt = ToolCallObservation(
+            invocation_id="root",
+            tool_call_id="native",
+            status=status,
+            started_at=10,
+            completed_at=12,
+            duration_ms=2000,
+            timing_source="executor" if source == "hermes" else "artifact",
+            model_call_ref=ModelCallRef(model_ref=model_ref, response_id="response"),
+        )
+    bundle = AgentObservationBundle(schema_version="2.0", source=source, records=[root, attempt])
+    if source != "opencode":
+        qualify_tool_observations(bundle, capture_key="0-0-a1")
+    raw = {
+        "ng_agent_observations": bundle.model_dump(mode="json"),
+        "ng_model_call_capture": {
+            "calls": [
+                {
+                    "model_call_id": "model",
+                    "response_id": "response",
+                    "model_ref": model_ref,
+                    "agent_instance": instance,
+                    "client_session_id": "root",
+                    "client_assistant_message_id": "message",
+                    "response": call().response,
+                }
+            ]
+        },
+    }
+    row = {"task_id": "task", "_ng_rollout_id": "0-0-a1"}
+    for version in ("2.0", "1.0"):
+        result = deepcopy(raw)
+        await enrich_run_result(
+            row, result, capture_dirs=[], observability_enabled=True, trajectory_schema_version=version
+        )
+        saved = result["ng_trajectory"]
+        item = saved["tool_calls"][0]
+        if version == "1.0":
+            assert item["duration_ms"] == 2000
+            assert not {"timings", "failure_id", "span_id", "agent_instance"}.intersection(item)
+            continue
+        assert item["model_call_id"] == "model"
+        assert item["agent_instance"] == instance
+        event = saved["failure_events"][item["failure_id"]]
+        assert event["attempt_id"] == item["span_id"]
+        assert event["failure_kind"] == f"{source}:tool_{status}"
+        assert item["timings"][0]["duration_source"] == ("reported" if source == "openclaw" else "monotonic")
+        assert not [gap for gap in saved["gaps"] if gap["code"].startswith("tool_")]
 
 
 async def test_enrichment_preserves_join_before_omitting_payloads_and_is_replay_safe():

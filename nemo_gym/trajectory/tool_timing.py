@@ -14,6 +14,7 @@ from nemo_gym.core.operation_timing import OperationTiming, TimingBoundary
 from nemo_gym.trajectory.model_call_record import tool_request_evidence
 from nemo_gym.trajectory.trajectory_record import (
     AgentInvocation,
+    AgentObservationBundle,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
@@ -27,6 +28,47 @@ def tool_attempt_id(*, producer_id: str, invocation_id: str, operation_key: str)
     """Derive a replay-stable ID from persisted operation identity, never timestamp or content."""
     identity = json.dumps([producer_id, invocation_id, operation_key], separators=(",", ":"))
     return "tool-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def tool_session_instance(source: str, capture_key: str) -> str:
+    """Use the same path-safe name on model requests and the session's tool records."""
+    return f"{source}.{hashlib.sha256(capture_key.encode()).hexdigest()[:24]}"
+
+
+def qualify_tool_observations(bundle: AgentObservationBundle, *, capture_key: str) -> None:
+    """Attach the executor or transcript evidence collected by Hermes and OpenClaw before serialization."""
+    instance = tool_session_instance(bundle.source, capture_key)
+    bundle.schema_version = "2.0"
+    for record in bundle.records:
+        if isinstance(record, AgentInvocation):
+            record.agent_instance = instance
+        if not isinstance(record, ToolCallObservation):
+            continue
+        record.agent_instance = instance
+        record.producer_id = instance
+        record.span_id = tool_attempt_id(
+            producer_id=instance, invocation_id=record.invocation_id, operation_key=record.tool_call_id
+        )
+        if record.timing_source is None:
+            continue
+        boundary = {"artifact": "transcript", "executor": "executor", "harness": "lifecycle"}[record.timing_source]
+        duration_source = "reported" if record.timing_source == "artifact" else "monotonic"
+        timing, gaps = normalize_operation_timing(
+            boundary=boundary,
+            timing_source=f"{bundle.source}.{record.timing_source}",
+            clock_domain=f"{instance}:wall",
+            started_at=record.started_at,
+            completed_at=record.completed_at,
+            duration_ms=record.duration_ms,
+            duration_source=duration_source if record.duration_ms is not None else None,
+        )
+        record.timings = [timing] if timing else []
+        bundle.gaps.extend(
+            ObservationGap(
+                code=code, invocation_id=record.invocation_id, agent_instance=instance, span_id=record.span_id
+            )
+            for code in gaps
+        )
 
 
 def normalize_operation_timing(

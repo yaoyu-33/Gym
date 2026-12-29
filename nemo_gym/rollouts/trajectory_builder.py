@@ -33,7 +33,12 @@ from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
 from nemo_gym.core.failure_records import FailureEvent
 from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
-from nemo_gym.trajectory.tool_timing import normalize_tool_calls, tool_snapshot_advances, tool_snapshot_output
+from nemo_gym.trajectory.tool_timing import (
+    normalize_tool_calls,
+    tool_attempt_id,
+    tool_snapshot_advances,
+    tool_snapshot_output,
+)
 from nemo_gym.trajectory.trajectory_format import project_result_v1, project_trajectory_v1, validate_failure_events
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_OBSERVATIONS_KEY,
@@ -549,6 +554,32 @@ def _build_trajectory_record(
                 else tool
                 for tool in tools
             ]
+    # Keep recovered tool failures separate from the episode's terminal verdict.
+    source = raw_observations.get("source") if observations_read else None
+    if source in {"hermes", "openclaw", "opencode"}:
+        for tool in tools:
+            if isinstance(tool, TrajectoryToolCall) or not tool.span_id or tool.failure_id:
+                continue
+            if tool.status not in {"failed", "timeout", "cancelled"}:
+                continue
+            attempt = tool_attempt_id(
+                producer_id=tool.producer_id or source, invocation_id=rollout_id, operation_key=tool.span_id
+            )
+            event = FailureEvent(
+                event_id=f"{attempt}-failure",
+                boundary="harness",
+                stage="agent",
+                operation="tool",
+                attempt_id=attempt,
+                failure_kind=f"{source}:tool_{tool.status}",
+                failure_reason=f"The harness reported tool status {tool.status}.",
+                exception_type=tool.error_type[:256] if tool.error_type else None,
+            )
+            encoded = event.model_dump(mode="json")
+            if failure_events.setdefault(event.event_id, encoded) == encoded:
+                tool.failure_id = event.event_id
+            else:
+                gaps.append(ObservationGap(code="failure_event_conflict", detail=event.event_id))
     tools, tool_gaps = normalize_tool_calls(
         tools,
         capture_key=rollout_id,

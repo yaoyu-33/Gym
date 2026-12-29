@@ -36,7 +36,13 @@ from nemo_gym.agents.utils.supervisor_client import EXPIRE_REQUEST_FILE
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult, read_text, stage_media, upload_text
-from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, TrajectoryRecord
+from nemo_gym.trajectory import (
+    AgentInvocation,
+    AgentObservationBundle,
+    ObservationGap,
+    TrajectoryRecord,
+    tool_session_instance,
+)
 from responses_api_agents.opencode_agent.artifacts import parse_opencode_observations
 from responses_api_agents.opencode_agent.observability import scope_opencode_activation
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
@@ -217,7 +223,6 @@ class OpenCodeSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     # All retained activations use this same sandbox clock. A new session gets a
     # separate domain; neither model-server clocks nor imported DBs are equated.
-    agent_instance: str = field(default_factory=lambda: f"opencode-agent:{uuid4().hex}", init=False)
     tool_clock_domain: str = field(default_factory=lambda: f"opencode-wall:{uuid4().hex}", init=False)
     observations: AgentObservationBundle | None = None
     stderr: str = ""
@@ -918,7 +923,7 @@ class OpenCodeSandboxSession(AgentSessionState):
                 observation_schema_version="2.0",
                 model_ref=self.model_ref,
                 clock_domain=self.tool_clock_domain,
-                agent_instance=self.agent_instance,
+                agent_instance=tool_session_instance("opencode", self.request.episode_id.capture_key),
                 message_ids=set(export.get("activation_message_ids", [])) if scoped else None,
                 # The supervisor ended OpenCode at its time limit, or as at it: a rollout stop and an expired
                 # checkpoint pause end OpenCode inside a step in the same way, whatever the reply then states.

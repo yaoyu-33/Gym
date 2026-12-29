@@ -960,6 +960,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
 
     config: OpenClawAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
+    tool_observation_source: ClassVar[str] = "openclaw"
     calls_model_from_sandbox: ClassVar[bool] = True
     supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
@@ -1862,6 +1863,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 transcript_available=bool(events),
                 prefer_openclaw_session_id=False,
                 capture_correlated=capture_correlated,
+                capture_key=state.request.episode_id.capture_key,
                 model_ref=self.config.model_server,
                 runtime_log=artifacts.get("stderr.log", ""),
             )
@@ -2523,6 +2525,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     tree_inputs.append((invocation_id, parent_id, conversation, events))
                 observations = build_openclaw_observation_tree(
                     tree_inputs,
+                    capture_key=rollout_id,
                     model_ref=self.config.model_server,
                 )
                 observations.gaps.extend(tree_gaps)
@@ -2537,6 +2540,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     ),
                     session_events,
                     transcript_available=transcript_available,
+                    capture_key=rollout_id,
                     model_ref=self.config.model_server,
                 )
                 if any(gap.code == "subagent_hierarchy_unavailable" for gap in tree_gaps):

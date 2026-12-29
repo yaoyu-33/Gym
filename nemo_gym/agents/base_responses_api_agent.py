@@ -141,6 +141,7 @@ from nemo_gym.server_runtime.request_handling.session_routing import SessionKind
 from nemo_gym.server_runtime.tool_access import ToolAccess
 from nemo_gym.telemetry.endpoints import traced_endpoint, traced_rollout_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
+from nemo_gym.trajectory.tool_timing import tool_session_instance
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
@@ -818,6 +819,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if record is None or record.state is None or record.closing:
             raise AgentSessionConflictError("Unknown or closing agent_session_id")
         return record.state
+
+    # Harnesses with per-session tool records also identify their calls on the model URL.
+    tool_observation_source: ClassVar[str | None] = None
 
     # How this agent takes part in partial-rollout checkpoints.
     # Agents that implement the AgentSessionHooks methods declare "exported".
@@ -1711,9 +1715,19 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         server_config = get_first_server_config_dict(self.server_client.global_config_dict, model_server_name)
         base_url = self.server_client._build_server_base_url(server_config)
         untrained = not trained and trace_context and current_model_sampling_segment() is not None
+        capture = self.server_client.global_config_dict.get("model_call_capture") or {}
+        instance = None
+        if (
+            self.tool_observation_source
+            and rollout_id
+            and isinstance(capture, Mapping)
+            and capture.get("trajectory_schema_version") == "2.0"
+        ):
+            instance = tool_session_instance(self.tool_observation_source, rollout_id)
         prefixed = apply_rollout_prefix(
             base_url,
             rollout_id,
+            agent_instance=instance,
             token_capture=self._token_id_capture_enabled(),
             trace_context=trace_context,
             model_sampling=MODEL_SAMPLING_NULL if untrained else None,

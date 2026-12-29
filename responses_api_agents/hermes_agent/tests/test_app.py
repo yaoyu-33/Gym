@@ -1255,6 +1255,12 @@ class TestRolloutCorrelation:
         )
         assert seen["base_url"] == "http://h:1/ng-rollout/rid/v1"
         assert episode.observations.source == "hermes"
+
+        server_client.global_config_dict = {"model_call_capture": {"trajectory_schema_version": "2.0"}}
+        first = agent.resolve_model_base_url(agent.config.model_server.name, "rid")
+        assert first.startswith("http://h:1/ng-rollout/rid/ng-agent-instance/hermes.")
+        assert first == agent.resolve_model_base_url(agent.config.model_server.name, "rid")
+        assert first != agent.resolve_model_base_url(agent.config.model_server.name, "other")
         assert episode.observations.records[0].invocation_id == "root"
 
 

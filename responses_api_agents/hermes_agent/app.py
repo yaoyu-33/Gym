@@ -92,6 +92,7 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    qualify_tool_observations,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
@@ -462,6 +463,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
 
     config: HermesAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
+    tool_observation_source: ClassVar[str] = "hermes"
     calls_model_from_sandbox: ClassVar[bool] = True
     supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
@@ -511,6 +513,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 result if isinstance(result, dict) else {"failed": True},
                 output.get("observations"),
                 runtime_info=state.runtime_info,
+                capture_key=state.request.episode_id.capture_key,
             )
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
@@ -693,6 +696,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         raw_observations: Any,
         *,
         runtime_info: HarnessProcessInfo | None,
+        capture_key: str | None = None,
     ) -> AgentObservationBundle:
         context_limited = self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
         gaps = [] if runtime_info is not None else [ObservationGap(code="runtime_info_unavailable")]
@@ -722,9 +726,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
                             ),
                         )
                     )
-                records.extend(
-                    ToolCallObservation.model_validate(tool) for tool in raw_observations.get("tools") or []
-                )
+                for raw_tool in raw_observations.get("tools") or []:
+                    fields = dict(raw_tool)
+                    response_id = fields.pop("response_id", None)
+                    tool = ToolCallObservation.model_validate(fields)
+                    if response_id and capture_key:
+                        tool.model_call_ref = ModelCallRef(model_ref=self.config.model_server, response_id=response_id)
+                    records.append(tool)
                 records.extend(
                     ContextCompactionObservation.model_validate(
                         {
@@ -737,11 +745,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     )
                     for compaction in raw_observations.get("compactions") or []
                 )
-                return AgentObservationBundle(
+                bundle = AgentObservationBundle(
                     source="hermes",
                     records=records,
                     gaps=[*gaps, *(ObservationGap.model_validate(gap) for gap in raw_observations.get("gaps") or [])],
                 )
+                if capture_key:
+                    qualify_tool_observations(bundle, capture_key=capture_key)
+                return bundle
             except Exception as error:
                 LOG.exception("failed to validate sandbox Hermes observations")
                 return AgentObservationBundle(
@@ -912,7 +923,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
         return AgentEpisode(
             response=response,
-            observations=self._sandbox_observations(result, output.get("observations"), runtime_info=runtime),
+            observations=self._sandbox_observations(
+                result,
+                output.get("observations"),
+                runtime_info=runtime,
+                capture_key=state.request.episode_id.capture_key,
+            ),
         )
 
     def _validate_request(
@@ -1122,6 +1138,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     result,
                     worker.get("observations"),
                     runtime_info=parse_runtime_info(worker.get("runtime")),
+                    capture_key=rollout_id,
                 )
             except Exception:
                 LOG.exception("Unable to project Hermes worker observations")

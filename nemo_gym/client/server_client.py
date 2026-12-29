@@ -428,11 +428,15 @@ def get_server_url(server_name: str) -> str:
     return f"http://{model_server_config['host']}:{model_server_config['port']}"
 
 
-def rollout_path_prefix(rollout_id: Optional[str], *, token_capture: bool = False) -> str:
+def rollout_path_prefix(
+    rollout_id: str | None, *, token_capture: bool = False, agent_instance: str | None = None
+) -> str:
     """Return the leading model-server path prefix for a rollout, if available."""
     if not rollout_id:
         return ""
-    return encode(CorrelationContext(capture_key=rollout_id, token_capture=token_capture))
+    return encode(
+        CorrelationContext(capture_key=rollout_id, token_capture=token_capture, agent_instance=agent_instance)
+    )
 
 
 def trace_context_path_segment() -> str:
@@ -458,7 +462,8 @@ def apply_rollout_prefix(
     *,
     token_capture: bool = False,
     trace_context: bool = True,
-    model_sampling: Optional[str] = None,
+    model_sampling: str | None = None,
+    agent_instance: str | None = None,
 ) -> str:
     """Append the rollout prefix, the current span's trace context while traces export, and the model sampling
     segment to a model-server root URL.
@@ -476,7 +481,7 @@ def apply_rollout_prefix(
     client): otherwise every later rollout's calls would be parented to the first one's span and
     sampled with its values.
     """
-    prefix = rollout_path_prefix(rollout_id, token_capture=token_capture) if rollout_id else ""
+    prefix = rollout_path_prefix(rollout_id, token_capture=token_capture, agent_instance=agent_instance)
     # An explicit segment always applies; the current request's only to a URL built for this rollout.
     current = current_model_sampling_segment() if trace_context else None
     prefix += model_sampling_path_segment(model_sampling if model_sampling is not None else current)

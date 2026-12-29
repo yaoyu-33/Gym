@@ -87,6 +87,7 @@ class SandboxHermesObserver:
         self._running_delegations: dict[str, str] = {}
         self._child_index = 0
         self._started_ticks: dict[tuple[str, str], float] = {}
+        self._request_ids: dict[tuple[str, str], set[str]] = {}
         self._tools: dict[tuple[str, str], dict[str, Any]] = {}
         self._invocations: dict[str, dict[str, Any]] = {
             "root": {
@@ -129,7 +130,10 @@ class SandboxHermesObserver:
     ) -> dict[str, Any]:
         self._record_conversation("root", result, error)
         with self._lock:
-            for tool in self._tools.values():
+            for key, tool in self._tools.items():
+                ids = self._request_ids.get(key, set())
+                if len(ids) == 1:
+                    tool["response_id"] = next(iter(ids))
                 if tool["status"] == "unknown":
                     tool["status"] = "incomplete"
             return {
@@ -219,6 +223,15 @@ class SandboxHermesObserver:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
                             response_ids.append(response_id)
+                        payload = (
+                            response
+                            if isinstance(response, dict)
+                            else (response.model_dump() if hasattr(response, "model_dump") else {})
+                        )
+                        for choice in payload.get("choices") or []:
+                            for request in (choice.get("message") or {}).get("tool_calls") or []:
+                                if call_id := request.get("id"):
+                                    self._request_ids.setdefault((invocation_id, call_id), set()).add(response_id)
                 else:
                     self._gap("model_response_id_unavailable", invocation_id)
             except Exception as error:

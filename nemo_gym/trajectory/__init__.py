@@ -36,7 +36,13 @@ if TYPE_CHECKING:
         rollouts_media_location,
         row_media_dirs,
     )
-    from nemo_gym.trajectory.tool_timing import normalize_operation_timing, normalize_tool_calls, tool_attempt_id
+    from nemo_gym.trajectory.tool_timing import (
+        normalize_operation_timing,
+        normalize_tool_calls,
+        qualify_tool_observations,
+        tool_attempt_id,
+        tool_session_instance,
+    )
     from nemo_gym.trajectory.trajectory_format import project_bundle_v1, project_trajectory_v1
     from nemo_gym.trajectory.trajectory_record import (
         NG_AGENT_OBSERVATIONS_KEY,
@@ -72,7 +78,9 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "normalize_operation_timing": "tool_timing",
     "normalize_tool_calls": "tool_timing",
+    "qualify_tool_observations": "tool_timing",
     "tool_attempt_id": "tool_timing",
+    "tool_session_instance": "tool_timing",
     "project_bundle_v1": "trajectory_format",
     "project_trajectory_v1": "trajectory_format",
     "AgentEpisode": "trajectory_record",

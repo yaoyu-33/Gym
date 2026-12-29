@@ -125,6 +125,7 @@ from nemo_gym.trajectory import (
     ObservationGap,
     SandboxObservation,
     TrajectoryRecord,
+    tool_session_instance,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 from nemo_gym.utils.release_metadata import GitHubMetadataUnavailable
@@ -1162,6 +1163,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
 
     config: OpenCodeAgentConfig
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
+    tool_observation_source: ClassVar[str] = "opencode"
     calls_model_from_sandbox: ClassVar[bool] = True
     supports_row_reasoning_effort: ClassVar[bool] = True
     # A one-activation session in a sandbox the agent borrows pauses OpenCode in place at a checkpoint and resumes
@@ -1422,7 +1424,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         model_ref=self.config.model_server,
                         # This fresh local database is written by one OpenCode launch.
                         clock_domain=f"opencode-wall:{uuid4().hex}",
-                        agent_instance=f"opencode-agent:{uuid4().hex}",
+                        agent_instance=tool_session_instance("opencode", invocation_id),
                         observation_schema_version="2.0",
                         ended_at_time_limit=timed_out,
                     )
