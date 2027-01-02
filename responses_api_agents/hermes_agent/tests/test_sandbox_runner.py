@@ -5,6 +5,7 @@ import asyncio
 import gzip
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -118,9 +119,14 @@ def _completion(message: dict) -> dict:
 
 
 class _ModelServer:
-    """Answer chat completions over HTTP in order and record each request body."""
+    """Answer chat completions over HTTP in order and record each request body.
 
-    def __init__(self, answers: list[dict], *, status_codes: list[int] | None = None) -> None:
+    ``delays`` holds, per request in order, the seconds to wait before answering; later requests answer at once.
+    """
+
+    def __init__(
+        self, answers: list[dict], *, status_codes: list[int] | None = None, delays: list[float] | None = None
+    ) -> None:
         self.answers = answers
         self.requests: list[dict] = []
         self.request_headers: list[dict[str, str]] = []
@@ -136,14 +142,20 @@ class _ModelServer:
                     body = gzip.decompress(body)
                 server.requests.append(json.loads(body))
                 server.request_headers.append(dict(self.headers))
-                answer = server.answers[min(len(server.requests), len(server.answers)) - 1]
+                received = len(server.requests)
+                answer = server.answers[min(received, len(server.answers)) - 1]
                 payload = json.dumps(answer).encode()
-                index = min(len(server.requests), len(server.answers)) - 1
-                self.send_response(status_codes[index] if status_codes is not None else 200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                index = min(received, len(server.answers)) - 1
+                if delays is not None and received <= len(delays):
+                    time.sleep(delays[received - 1])
+                try:
+                    self.send_response(status_codes[index] if status_codes is not None else 200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client dropped a delayed request.
 
             def log_message(self, *_args) -> None:
                 pass
@@ -505,6 +517,49 @@ def test_granted_mcp_tools_reach_the_seeded_resources_session(tmp_path, restore_
     assert [state["weather_calls"] for state in resources.session_id_to_state.values()] == [
         [{"city": "Paris", "weather": "The weather in Paris is sunny and 72 F."}]
     ]
+
+
+def test_file_search_uses_a_program_packed_with_the_runtime(tmp_path) -> None:
+    """Without the program its search runs, Hermes refuses to look for files by name under the home directory."""
+    home, tools, prefix, session = (tmp_path / name for name in ("home", "tools", "prefix", "session"))
+    program = prefix / "hermes-programs/search/rg"
+    for directory in (home, tools, program.parent, session):
+        directory.mkdir(parents=True)
+    # Only these tools, so that a search program on the test host is not found.
+    for tool in ("bash", "sh", "env", "cat", "head", "find", "pwd", "mktemp", "rm", "mv", "chmod", "uname"):
+        if path := shutil.which(tool):
+            (tools / tool).symlink_to(path)
+    program.write_text(f"#!/bin/sh\necho {home}/needle.txt\n")
+    program.chmod(0o755)
+    packed = {"search": {"entry": "search", "path": ["search"]}}
+    (prefix / "hermes-programs/programs.json").write_text(json.dumps(packed))
+    arguments = json.dumps({"target": "files", "pattern": "needle*", "path": str(home)})
+    call = {"id": "call-1", "type": "function", "function": {"name": "search_files", "arguments": arguments}}
+    # The runner finds packed programs beside its own interpreter.
+    driver = """
+import pathlib, sys
+sys.prefix = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+import sandbox_runner
+raise SystemExit(sandbox_runner._run_worker(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])))
+"""
+    with _ModelServer(
+        [_completion({"content": None, "tool_calls": [call]}), _completion({"content": "done"})]
+    ) as server:
+        payload = _payload(server.base_url, enabled_toolsets=["file"], max_turns=3)
+        (session / "input.json").write_text(json.dumps(payload))
+        paths = (prefix, Path(sandbox_runner.__file__).parent, session / "input.json", session / "output.json")
+        result = subprocess.run(
+            [str(host_python()), "-c", driver, *map(str, paths)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={"HOME": str(home), "PATH": str(tools)},
+        )
+    assert result.returncode == 0, result.stderr
+    outputs = [message["content"] for message in server.requests[1]["messages"] if message["role"] == "tool"]
+    assert "needle.txt" in outputs[0] and "error" not in outputs[0]
+    assert json.loads((session / "output.json").read_text())["runtime"]["packed_programs"] == ["search"]
 
 
 def test_required_mcp_server_that_does_not_connect_fails_before_the_model(tmp_path, restore_process_globals) -> None:
@@ -991,6 +1046,72 @@ def test_configured_context_length_reaches_the_pinned_worker(tmp_path) -> None:
 
     assert result["error"] == "Prompt used 65500 of 65536 context tokens; no room to answer"
     assert agent.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
+
+
+def test_configured_model_call_stale_timeout_is_the_limit_for_any_model_name(tmp_path) -> None:
+    """Unset, Hermes keys this limit on the model's name. Configured, a name on its reasoning-model list and any
+    other name get the same limit, and a run with the setting still completes."""
+    agent = _hermes(model_call_stale_timeout_seconds=1500)
+    names = ["qwen3-coder", "policy_model"]
+    driver = """
+import json, pathlib, sys
+sys.path[:0] = json.loads(sys.argv[1])
+import sandbox_runner
+status = sandbox_runner._run_worker(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+from run_agent import AIAgent
+limits = {}
+for name in json.loads(sys.argv[5]):
+    hermes = AIAgent(
+        base_url=sys.argv[6], api_key='gym', model=name, provider='custom', api_mode='chat_completions',
+        enabled_toolsets=[], quiet_mode=True, skip_context_files=True, skip_memory=True,
+    )
+    limits[name] = hermes._compute_non_stream_stale_timeout({'messages': []})
+pathlib.Path(sys.argv[4]).write_text(json.dumps(limits))
+raise SystemExit(status)
+"""
+    input_path, output_path, report_path = (tmp_path / name for name in ("input.json", "output.json", "report.json"))
+    with _ModelServer([_completion({"content": "done"})]) as model:
+        input_path.write_text(json.dumps(_payload(model.base_url, config_yaml=agent._build_config())))
+        process = subprocess.run(
+            [
+                str(host_python()),
+                "-I",
+                "-c",
+                driver,
+                json.dumps([str(Path(sandbox_runner.__file__).parent)]),
+                str(input_path),
+                str(output_path),
+                str(report_path),
+                json.dumps(names),
+                model.base_url,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+
+    assert process.returncode == 0, process.stderr
+    assert json.loads(output_path.read_text())["result"]["final_response"] == "done"
+    assert json.loads(report_path.read_text()) == {name: 1500.0 for name in names}
+
+
+def test_model_call_dropped_at_the_stale_timeout_is_observed_and_the_retry_answers(tmp_path) -> None:
+    """Hermes drops a model call that stays silent past the configured stale timeout and retries it itself. The run
+    completes on the retry, and the worker's output names the dropped call once."""
+    agent = _hermes(model_call_stale_timeout_seconds=1)
+    with _ModelServer([_completion({"content": "done"})], delays=[4.0]) as model:
+        output = _run(_payload(model.base_url, config_yaml=agent._build_config(), max_turns=4), tmp_path)
+
+    assert len(model.requests) == 2
+    assert output["result"]["completed"]
+    assert output["result"]["final_response"] == "done"
+    [timeout] = output["observations"]["model_call_timeouts"]
+    assert (timeout["invocation_id"], timeout["model_call"], timeout["attempt"]) == ("root", 1, 1)
+    assert timeout["elapsed_ms"] >= 1000
+    assert output["observations"]["invocations"][0]["status"] == "completed"
+    assert output["observations"]["invocations"][0]["model_response_ids"] == ["chatcmpl-test"]
 
 
 def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path) -> None:

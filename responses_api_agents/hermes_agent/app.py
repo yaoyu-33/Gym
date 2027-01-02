@@ -22,7 +22,8 @@ import sys
 import tempfile
 import threading
 from asyncio import Semaphore
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, time
 from typing import Any, Callable, ClassVar, Optional
@@ -59,6 +60,7 @@ from nemo_gym.core import (
     MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
+    FailureBoundary,
     MediaFile,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -72,8 +74,10 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     NeMoGymSummary,
+    NgFailureEvent,
     UnsupportedContentError,
     current_model_call_reasoning_effort,
+    observe_failure,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -100,8 +104,10 @@ from responses_api_agents.hermes_agent.sandbox import (
     HarnessProcessInfo,
     HermesPlatformUnsupportedError,
     HermesSandboxSession,
+    packed_programs_metadata,
     parse_runtime_info,
 )
+from responses_api_agents.hermes_agent.task_context import read_task_context, task_mcp_servers, task_skills_dir
 
 
 # Legacy /run grades these request rejections and masks other provider failures.
@@ -276,6 +282,11 @@ LOG = logging.getLogger(__name__)
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
+def _hermes_mcp_prefix(server: str) -> str:
+    """The prefix Hermes gives the tools of the MCP server ``server``."""
+    return "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
+
+
 def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     """Rename Hermes' ``mcp__<server>__<tool>`` to Gym's ``mcp__<granted server>__<tool>``, which Gym strips.
 
@@ -285,10 +296,85 @@ def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     name stays as Hermes wrote it.
     """
     for server in sorted(server_names, key=len, reverse=True):
-        prefix = "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
+        prefix = _hermes_mcp_prefix(server)
         if name.startswith(prefix):
             return f"mcp__{server}__{name[len(prefix) :]}"
     return name
+
+
+def _indistinguishable_mcp_servers(server_names: Iterable[str]) -> tuple[str, str] | None:
+    """Find two servers that could register the same tool, including a delimiter inside a server name."""
+    # Sorting puts a prefix directly before its first extension. For example, store's sales__read and
+    # store--sales' read both become mcp__store__sales__read.
+    prefixes = sorted((_hermes_mcp_prefix(name), name) for name in set(server_names))
+    for (prefix, server), (other_prefix, other) in pairwise(prefixes):
+        if other_prefix.startswith(prefix):
+            return server, other
+    return None
+
+
+# Entries of ``disabled_toolsets`` that take a task's tools away, as Hermes resolves them. ``all`` and ``*`` name
+# every toolset. The skill tools are the ``skills`` toolset, which Hermes also accepts as ``skills_tools``.
+_EVERY_TOOLSET = frozenset({"all", "*"})
+_SKILL_TOOLSETS = frozenset({"skills", "skills_tools"})
+
+
+async def _colliding_mcp_toolsets(server_names: set[str]) -> list[str]:
+    """Bare aliases that Hermes resolves as a wildcard, a built-in, or another server's canonical toolset."""
+    if not server_names:
+        return []
+    reserved = _EVERY_TOOLSET | {f"mcp-{name}" for name in server_names} | await asyncio.to_thread(builtin_toolsets)
+    return sorted(server_names & reserved)
+
+
+def _withheld_task_toolsets(disabled: Iterable[str], *, server_names: Iterable[str], has_skills: bool) -> list[str]:
+    """The entries of ``disabled`` that would hide tools the task declares.
+
+    Hermes subtracts the disabled toolsets after the ones it enables. It registers an MCP server's tools as the
+    toolset ``mcp-<server>`` and accepts the bare server name for it.
+    """
+    servers = set(server_names)
+    selectors = servers | {f"mcp-{name}" for name in servers}
+    if has_skills:
+        selectors.update(_SKILL_TOOLSETS)
+    if selectors:
+        selectors.update(_EVERY_TOOLSET)
+    return sorted(selectors.intersection(disabled))
+
+
+def _model_call_timeout_failures(raw_observations: object) -> list[NgFailureEvent]:
+    """The model calls Hermes dropped at its stale timeout, as failures the harness observed.
+
+    Hermes retries a dropped call itself, so a run that then completes would otherwise read as a clean first
+    attempt. Each failure keeps the ID the worker gave it: reading one worker output twice reports it once.
+    Hermes exposes no request ID for a dropped call, so the operation is numbered within its invocation.
+    """
+    failures: list[NgFailureEvent] = []
+    timeouts = raw_observations.get("model_call_timeouts") if isinstance(raw_observations, dict) else None
+    if not isinstance(timeouts, list):
+        return failures
+    for timeout in timeouts:
+        try:
+            operation_id = f"{timeout['invocation_id']}-model-call-{int(timeout['model_call'])}"
+            failures.append(
+                NgFailureEvent(
+                    boundary=FailureBoundary.HARNESS,
+                    failure_kind=MODEL_TRANSPORT_ERROR,
+                    failure_reason=(
+                        "Hermes dropped a model call at its stale timeout after "
+                        f"{float(timeout['elapsed_ms']) / 1000:.0f}s without a response"
+                    ),
+                    event_id=str(timeout["event_id"]),
+                    operation="model_request",
+                    operation_id=operation_id,
+                    attempt_id=f"{operation_id}-attempt-{int(timeout['attempt'])}",
+                    stage="agent",
+                    exception_type=str(timeout.get("error_type") or "TimeoutError"),
+                )
+            )
+        except (KeyError, OverflowError, TypeError, ValueError):
+            LOG.warning("Ignoring a malformed Hermes model-call timeout observation")
+    return failures
 
 
 # if ray close sys.stderr mid-request, write to the original fd
@@ -417,6 +503,13 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     context_length: int | None = Field(
         default=None, ge=64_000, validation_alias=AliasChoices("context_window", "context_length")
     )
+    # Hermes' `providers.custom.stale_timeout_seconds`: how long one model call may run without a response before
+    # Hermes drops and retries it; after five drops in a row the call fails. Calls are not streamed, so this bounds
+    # the whole call, thinking included. Unset, Hermes decides from the model's name and the Model Server address:
+    # 180 to 600 seconds for a name on its reasoning-model list, otherwise no limit at a local or private address
+    # and 90 seconds elsewhere. Set, every model gets this limit; at or above Hermes' request timeout (1800
+    # seconds) only that timeout is left.
+    model_call_stale_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     chat_template_kwargs_enabled: bool = True
     retain_inline_tokens_on_tool_id_change: bool = Field(
         default=False,
@@ -500,13 +593,10 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 "Hermes Agent supports only MCP tool grants; required grants it cannot use: "
                 + ", ".join(sorted(unsupported)),
             )
-        # Hermes exposes each MCP server as a toolset of the same name, so a name must not shadow a built-in one.
-        granted = [access.name for access in tool_accesses if isinstance(access, MCPToolAccess)]
-        colliding = sorted(set(granted) & await asyncio.to_thread(builtin_toolsets)) if granted else []
+        granted = {access.name for access in tool_accesses if isinstance(access, MCPToolAccess)}
+        colliding = await _colliding_mcp_toolsets(granted)
         if colliding:
-            raise AgentSeedRejectedError(
-                "MCP tool grants collide with Hermes toolsets: " + ", ".join(sorted(colliding))
-            )
+            raise AgentSeedRejectedError("MCP tool grants collide with Hermes toolsets: " + ", ".join(colliding))
         return await self._initialize_agent_session_state(body.agent_session_id, body)
 
     def _require_agent_session(self, agent_session_id: str) -> HermesSandboxSession:
@@ -558,7 +648,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
         except (NotImplementedError, OSError):
             pass  # not supported on this platform (e.g. Windows, non-main thread)
 
-    def _build_config(self, mcp_accesses: list[MCPToolAccess] | None = None) -> str:
+    def _build_config(
+        self, mcp_accesses: list[MCPToolAccess] | None = None, task_context: Mapping[str, Any] | None = None
+    ) -> str:
         import yaml
 
         model: str | dict[str, Any] = self._model_name()
@@ -592,6 +684,10 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 "enabled": self.config.checkpoints_enabled,
             },
         }
+        if self.config.model_call_stale_timeout_seconds is not None:
+            # The worker builds every agent with provider "custom", and delegated children on a custom endpoint keep
+            # it, so this is the provider Hermes looks the limit up under. A block without a URL only tunes it.
+            config["providers"] = {"custom": {"stale_timeout_seconds": self.config.model_call_stale_timeout_seconds}}
         if mcp_accesses:
             # A grant is for tools, so Hermes' resource and prompt helper tools stay off.
             config["mcp_servers"] = {
@@ -602,6 +698,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 }
                 for access in mcp_accesses
             }
+        # The task's own servers; one that a grant already names keeps the grant's connection.
+        for name, entry in task_mcp_servers(task_context or {}).items():
+            config.setdefault("mcp_servers", {}).setdefault(name, entry)
+        if (skills_dir := task_skills_dir(task_context or {})) is not None:
+            # Hermes lists the skills it finds there beside its own; its skill tools are in the CLI toolset.
+            config["skills"] = {"external_dirs": [skills_dir]}
         return yaml.dump(config, default_flow_style=False)
 
     def model_post_init(self, __context: Any) -> None:
@@ -690,6 +792,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
         )
         try:
             await state.install_runtime(install_timeout=self.config.sandbox_install_timeout_seconds)
+            if not owns_sandbox:
+                state.task_context = await read_task_context(sandbox)
+                await self._check_task_tools(body, state.task_context)
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -701,6 +806,37 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(str(error)) from error
             raise
         return state
+
+    def supports_task_tool_context(self) -> bool:
+        """Hermes gets the task's own MCP servers and skills directory through its configuration."""
+        return True
+
+    async def _check_task_tools(self, body: AgentSeedSessionRequest, task_context: Mapping[str, Any]) -> None:
+        """Refuse at seed a declaration Hermes cannot be given, not at the first activation."""
+        servers = task_mcp_servers(task_context)
+        skills_dir = task_skills_dir(task_context)
+        granted = {access.name for access in self.effective_tool_accesses(body) if isinstance(access, MCPToolAccess)}
+        server_names = granted | set(servers)
+        colliding = await _colliding_mcp_toolsets(server_names) if servers else []
+        if colliding:
+            raise AgentSeedRejectedError(
+                "The task's MCP servers collide with Hermes toolsets: " + ", ".join(colliding)
+            )
+        # One name used by a grant and the task is one server; two names with one prefix are two servers whose
+        # calls the response could not tell apart.
+        indistinguishable = _indistinguishable_mcp_servers(server_names)
+        if indistinguishable:
+            raise AgentSeedRejectedError(
+                "Hermes gives the tools of these MCP servers the same name prefix: " + " and ".join(indistinguishable)
+            )
+        # The worker passes disabled_toolsets on, and Hermes applies it after the toolsets it enables.
+        withheld = _withheld_task_toolsets(
+            self.config.disabled_toolsets or [], server_names=servers, has_skills=skills_dir is not None
+        )
+        if withheld:
+            raise AgentSeedRejectedError(
+                "disabled_toolsets withholds toolsets the task declares: " + ", ".join(withheld)
+            )
 
     def _model_name(self) -> str:
         return self.config.model or str(self.config.model_server.name)
@@ -817,23 +953,32 @@ class HermesAgent(SimpleResponsesAPIAgent):
         agent_session_id: str,
         rollout_id: str | None,
         mcp_accesses: list[MCPToolAccess],
+        task_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = self._conversation_params(body)
+        granted = [access.name for access in mcp_accesses]
+        # The task's own servers are required, as the task declares them for its tools.
+        task_servers = list(task_mcp_servers(task_context or {}))
+        server_names = [*granted, *(name for name in task_servers if name not in granted)]
+        required = [access.name for access in mcp_accesses if access.required]
+        required += [name for name in task_servers if name not in required]
         agent_instance = self.session_agent_instance("hermes", agent_session_id)
         enabled_toolsets = self.config.enabled_toolsets
         if enabled_toolsets is not None:
-            # A restricted tool list would otherwise hide the tools this episode was granted.
-            enabled_toolsets = [*enabled_toolsets, *(access.name for access in mcp_accesses)]
+            # A restricted tool list would otherwise hide the tools this episode was granted or the task brings.
+            enabled_toolsets = [*enabled_toolsets, *server_names]
+            if task_skills_dir(task_context or {}) is not None and "skills" not in enabled_toolsets:
+                enabled_toolsets.append("skills")
         return {
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "agent_session_id": agent_session_id,
             "chat_template_kwargs_enabled": self.config.chat_template_kwargs_enabled,
             "retain_inline_tokens_on_tool_id_change": self.config.retain_inline_tokens_on_tool_id_change,
-            "config_yaml": self._build_config(mcp_accesses),
+            "config_yaml": self._build_config(mcp_accesses, task_context),
             "disabled_toolsets": self.config.disabled_toolsets,
             "enabled_toolsets": enabled_toolsets,
-            "mcp_servers": [access.name for access in mcp_accesses],
-            "required_mcp_servers": [access.name for access in mcp_accesses if access.required],
+            "mcp_servers": server_names,
+            "required_mcp_servers": required,
             **params,
             "max_turns": self.config.max_turns,
             "model": self._model_name(),
@@ -865,6 +1010,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             agent_session_id=agent_session_id,
             rollout_id=state.request.episode_id.capture_key,
             mcp_accesses=mcp_accesses,
+            task_context=state.task_context,
         )
         timeout = self._agent_timeout_sec(body)
         timed_out = False
@@ -904,6 +1050,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         result = output.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
+        state.observed_failures = _model_call_timeout_failures(output.get("observations"))
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
         runtime = state.runtime_info
@@ -914,13 +1061,17 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
-        response = self.report_outcome(response, result)
-        # A run that its context window or its time limit ended is incomplete, not failed, also when Hermes
-        # recorded an error while it was stopping: the work it kept is graded. ``hermes_error`` keeps the text.
-        if self.classify_outcome(result).failure_kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
+        # Set the final status before reporting the outcome so a limit that raced an error does not select a
+        # failure for a gradable partial response. ``hermes_error`` keeps the text.
+        kind = self.classify_outcome(result).failure_kind
+        if kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
             response = response.model_copy(update={"status": "incomplete", "error": None})
+        if kind == MODEL_CONTEXT_LIMIT:
+            response = self.report_context_limit(response)
+        else:
+            response = self.report_outcome(response, result)
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
-        server_names = [access.name for access in mcp_accesses]
+        server_names = payload["mcp_servers"]
         for item in response.output:
             if getattr(item, "type", None) == "function_call":
                 item.name = _gym_mcp_tool_name(item.name, server_names)
@@ -937,6 +1088,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 harness_pid=str(runtime.pid),
                 harness_python=runtime.python or "",
             )
+            response.metadata.update(packed_programs_metadata(runtime))
         return AgentEpisode(
             response=response,
             observations=self._sandbox_observations(
@@ -1150,12 +1302,15 @@ class HermesAgent(SimpleResponsesAPIAgent):
         payload["api_key"] = self.config.api_key or os.environ.get("OPENAI_API_KEY", "gym")  # pragma: allowlist secret
         worker, interrupted = await self._run_host_worker(payload)
         result = worker["result"]
+        for failure in _model_call_timeout_failures(worker.get("observations")):
+            observe_failure(failure)
+        runtime = parse_runtime_info(worker.get("runtime"))
         if observation_collector is not None:
             try:
                 observations = self._sandbox_observations(
                     result,
                     worker.get("observations"),
-                    runtime_info=parse_runtime_info(worker.get("runtime")),
+                    runtime_info=runtime,
                     agent_instance=self.session_agent_instance("hermes", payload["agent_session_id"]),
                 )
             except Exception:
@@ -1167,7 +1322,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 observation_collector(observations)
             except Exception:
                 LOG.exception("Unable to return Hermes observations")
-        return self._response_from_result(
+        response = self._response_from_result(
             body=body,
             result=result,
             model_name=self._model_name(),
@@ -1176,6 +1331,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
+        # The portable runtime runs this path inside the task image and has packed programs too.
+        response.metadata = {**(response.metadata or {}), **packed_programs_metadata(runtime)}
+        return response
 
     async def _run_host_worker(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         python = await asyncio.to_thread(host_python)
@@ -1252,7 +1410,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             assert state.task is not None
             # A disconnected HTTP waiter must not cancel the shared activation. Session close
             # owns cancellation; identical retries join this task or replay its result/error.
-            return (await asyncio.shield(state.task)).model_copy(deep=True)
+            try:
+                return (await asyncio.shield(state.task)).model_copy(deep=True)
+            finally:
+                # Every request that waited for the activation, the first and each replay, reports what it observed.
+                for failure in state.observed_failures:
+                    observe_failure(failure)
         if not isinstance(rollout_id, str):
             return await self._create_response(body)
         episode = await self._create_episode(body, rollout_id=rollout_id)

@@ -273,7 +273,29 @@ fails after about 300 seconds, Bun's default `fetch` timeout. Before the first m
 their status: a required grant that did not connect fails the activation, and an optional one is
 reported as an `mcp_server_skipped` gap. A run that called the model but left no readable status
 also fails, because nothing confirms its required tools; a run that failed for another reason keeps
-that cause. `context_window` and `max_output_tokens` are independent
+that cause. Either failure answers 502, and its failure report selects a harness event of the
+`agent` stage with the operation `opencode.mcp_connect`, so a caller can tell it from another 502.
+
+A Harbor task can declare tools of its own: `[[environment.mcp_servers]]` and `skills_dir`, which the `harbor`
+environment server leaves in `/tmp/.nemo-gym/task.json` in the borrowed sandbox. An OpenCode 1 session reads that
+file at seed and declares `supports_task_tool_context`, so the environment server gives it such a task:
+
+- Each MCP server of the task becomes an OpenCode MCP server under its own name, required like a required grant: a
+  server with a `url` (`sse` or `streamable-http`) is a `remote` entry, which tries streamable HTTP and then SSE, and
+  a `stdio` server is a `local` entry that OpenCode starts in the sandbox. A server a grant already names keeps the
+  grant's connection and becomes required. The task's servers and the grants together follow the naming rule above:
+  two of them whose tools could share a name refuse the seed.
+- `skills_dir` is added to OpenCode's `skills.paths`, and that session may call the `skill` tool, which the default
+  permission profile otherwise denies: the skills are part of the task. A profile written as one action
+  (`permission: deny`) keeps that action for every other tool.
+
+A declaration OpenCode cannot be given (a server without a name or endpoint, a relative `skills_dir`) refuses the
+seed with a 422, and a file that cannot be read fails the seed, rather than run the task without its tools. A read
+that succeeds on a later attempt keeps the sandbox provider's failure of the earlier one in the seed's failure report.
+A session in a sandbox the adapter created has no such file. OpenCode 2 sessions do not read it yet and do not
+declare `supports_task_tool_context`, so the environment server keeps refusing those tasks to them.
+
+`context_window` and `max_output_tokens` are independent
 config settings; leave room for the prompt in the served model's context. Request-level overrides
 are not silently ignored.
 Session `opencode_config` permits only `permission`, `tools`, a boolean `snapshot`, `attachment`, `compaction.auto`,
@@ -433,8 +455,17 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   failure (a retryable API error, 429 or 5xx, or a lost connection) and the sandbox still runs and answers
   a command. A model error OpenCode reported itself (an API error, a failure that the model server reported
   inside its reply, or context overflow on a completed turn) is not graded here: it keeps its classified
-  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
-  error and the episode is retried.
+  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. If the endpoint rejected the last
+  request of a failed run returned for grading, the response preserves the provider's message in `error.message`
+  and carries `model_request_error` and the HTTP status alongside `graded_agent_error`. For these rejections,
+  the default policy verifies HTTP 400, 413 and 422, retries 408 and 425, and skips verification for other
+  4xx responses that reach this path. A retry can start a full episode in a fresh sandbox.
+  For confirmed HTTP 401 or 403 refusals, Harbor reports `provider_credentials_rejected`. With
+  `require_complete=true`, the run stops without an aggregate score. After fixing the credentials, resume
+  to retry the affected episodes and reuse completed results. An explicit `fail` policy keeps a refusal terminal.
+  `agent_outcome_policy.by_status_code` overrides these actions. A task-folder run that enables
+  `forward_configuration_refusals` reports a 400 for invalid run settings as `model_request_rejected` and skips
+  verification. Other execution errors are retried.
 
 ## Prompt date
 

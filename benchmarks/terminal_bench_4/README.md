@@ -20,6 +20,21 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   agent sessions. It runs the task folders of
   [`environments/harbor/terminal_bench_4`](../../environments/harbor/terminal_bench_4/README.md)
   through the Harbor environment server (`harbor_target` in `miniswe.yaml`).
+- `terminal_bench_4/opencode`: OpenCode in
+  [`opencode_agent`](../../responses_api_agents/opencode_agent/README.md) agent sessions, on the same task
+  folders and Harbor environment server, with the episode bound and setup allowance of the mini-SWE profile
+  and OpenCode's run limit raised to the tasks' 8-hour agent budget. `--concurrency` sets both the collector
+  and OpenCode limits (default 66, one pass over the dataset). A run that died while its sandbox still
+  runs is graded as it stands (`verify_after_agent_error`), as a killed mini-SWE run is.
+  OpenCode uses a working `rg` on the task's `PATH`. Otherwise the agent server uploads pinned ripgrep 15.1.0
+  for OpenCode's grep and glob tools, including on Fedora (`retro-console-soc`). The agent server needs GitHub
+  access on a cache miss. For tasks without download access, supply the
+  [OpenCode binary](../../responses_api_agents/opencode_agent/README.md#offline-sandbox-runtimes-and-native-model-identity)
+  with `sandbox_executable_path` and `sandbox_executable_sha256` or use an image with the runtime cached.
+  If setup needs to install missing packages, exclude the three non-root tasks (`fp8-rmsnorm-gemm`,
+  `risk-scorer-replay`, `rs-archive-clone`) with `--exclude-tasks` or compare harnesses on the other 63 tasks
+  with `++task_ids_fpath=benchmarks/terminal_bench_4/root_image_tasks.txt`.
+  It has no step limit, so its scores are not comparable with the mini-SWE profile's Artificial Analysis settings.
 - `terminal_bench_4/openclaw`: OpenClaw in
   [`openclaw_agent`](../../responses_api_agents/openclaw_agent/README.md) agent sessions, on the same task folders
   and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4` and
@@ -29,6 +44,11 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): mini-SWE 2.4.6 in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.
+- `terminal_bench_4/hermes` runs [Hermes](../../responses_api_agents/hermes_agent/README.md)
+  in the same Harbor task sandboxes as the mini-SWE profile. Hermes loads any MCP servers and skills a task declares.
+  The preset allows up to 8 hours (`tb4_agent_max_timeout_sec`) and 500 turns (`tb4_max_steps`).
+  `--concurrency` sets how many episodes the collector and Hermes can run at once. Both default to 66,
+  so episodes can start work as soon as they receive their sandboxes.
 
 ## Artificial Analysis comparison
 
@@ -98,13 +118,13 @@ to be ready; on this path they are deployment settings too, under
 with a process kill, the agent's own memory blowup is graded; with a whole-sandbox
 kill (the deployment's default without the label), the row is lost and rerun.
 
-Select tasks with `--only-tasks` and `--exclude-tasks`. `--agent-type` runs
-another harness on the same tasks with its own shipped limits, not the Artificial
-Analysis settings: `hermes_agent`, for example, keeps 30 turns and a
-21,600-second runner, below the tasks' 28,800-second agent budget. Only the
-episode bound carries over, so those scores are not comparable with this
-profile's. `++tb4_max_steps`, `++tb4_step_timeout_sec` and
-`++tb4_agent_max_timeout_sec` apply to mini-SWE only.
+Select tasks with `--only-tasks` and `--exclude-tasks`. To use another harness
+with its benchmark settings, change `--benchmark` in the command above to the
+corresponding preset, such as `--benchmark terminal_bench_4/hermes`.
+Using `--agent-type` on the mini-SWE profile keeps the episode bound but loads
+the selected harness's shipped limits. For example, `--agent-type hermes_agent`
+gives Hermes 30 turns and 21,600 seconds. The mini-SWE profile's step and
+timeout overrides do not apply to a replacement harness.
 
 ### Scoring
 
